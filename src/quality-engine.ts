@@ -1,8 +1,7 @@
 import * as github from "./github.js";
 import * as config from "./config.js";
 import * as greptile from "./greptile.js";
-import * as api from "./api.js";
-import type { Task, QualityGate, QualityResult, PRData } from "./types.js";
+import type { QualityGate, QualityResult, PRData } from "./types.js";
 
 function getGreptileStatusCheck(pr: PRData | null): string | null {
   if (!pr?.statusCheckRollup) return null;
@@ -116,50 +115,12 @@ async function runGates(
   }
 }
 
-export async function check(task: Task): Promise<QualityResult> {
-  const gates: QualityGate[] = [];
-
-  const hasPR = !!(task.pullRequest && task.pullRequest.number);
-  gates.push({ name: "pr_exists", pass: hasPR, detail: hasPR ? `PR#${task.pullRequest!.number}` : "No PR created" });
-
-  if (!hasPR) {
-    return {
-      pass: false, passed: 0, total: 1, gates,
-      summary: "No PR. Create one first: capy pr " + (task.identifier || task.id),
-    };
-  }
-
-  const cfg = config.load();
-  const repo = task.pullRequest!.repoFullName || (cfg.repos[0] && cfg.repos[0].repoFullName);
-  if (!repo) {
-    return { pass: false, passed: 0, total: 1, gates, summary: "No repo configured. Run: capy init" };
-  }
-  const prNum = task.pullRequest!.number!;
-
-  const pr = github.getPR(repo, prNum);
-  await runGates(gates, repo, prNum, pr);
-
-  // Tests gate (requires Capy diff API, only available for tasks)
-  const thresholds = cfg.quality || { reviewProvider: "greptile", requireTests: false };
-  if (thresholds.requireTests) {
-    let diffFiles = null;
-    try { diffFiles = (await api.getDiff(task.identifier || task.id)).files || null; } catch {}
-    const hasTests = diffFiles ? github.diffHasTests(diffFiles) : false;
-    gates.push({ name: "tests", pass: hasTests, detail: hasTests ? "Tests in diff" : "No test files in diff" });
-  }
-
-  const result = summarize(gates);
-  return { ...result, gates };
-}
-
 /**
- * Run quality gates directly on a GitHub PR, without requiring a Capy task.
- * Skips the `tests` gate (needs Capy diff API) and `pr_exists` (we know it exists).
+ * Run quality gates directly on a GitHub PR.
  */
 export async function checkPR(repo: string, prNum: number): Promise<QualityResult> {
   const gates: QualityGate[] = [];
 
-  // PR exists (we know it does since caller found it)
   gates.push({ name: "pr_exists", pass: true, detail: `PR#${prNum}` });
 
   const pr = github.getPR(repo, prNum);

@@ -1,6 +1,6 @@
 import { defineCommand } from "citty";
 import { jsonArg } from "./_shared.js";
-import type { ListResponse, Thread, Task } from "../types.js";
+import type { ListResponse, Thread } from "../types.js";
 import type { OpenPR } from "../github.js";
 
 export const init = defineCommand({
@@ -279,22 +279,10 @@ export const tools = defineCommand({
 
     const all: Record<string, { args: string; desc: string }> = {
       captain:    { args: "<prompt>",              desc: "Start Captain thread" },
-      build:      { args: "<prompt>",              desc: "Start Build agent (isolated)" },
       threads:    { args: "[list|get|msg|stop]",   desc: "Manage threads" },
       status:     { args: "",                      desc: "Dashboard" },
-      list:       { args: "[status]",              desc: "List tasks" },
-      get:        { args: "<id>",                  desc: "Task details" },
-      start:      { args: "<id>",                  desc: "Start task" },
-      stop:       { args: "<id> [reason]",         desc: "Stop task" },
-      msg:        { args: "<id> <text>",           desc: "Message task" },
-      diff:       { args: "<id>",                  desc: "View diff" },
-      pr:         { args: "<id> [title]",          desc: "Create PR" },
-      review:     { args: "<id>",                  desc: "Quality gates check" },
       "review-pr":{ args: "<repo> <pr#>",          desc: "Quality gates on a PR directly" },
-      dispatch:    { args: "[repo] [pr#]",          desc: "Dispatch Capy platform review via Captain" },
-      "re-review":{ args: "<id>",                  desc: "Trigger Greptile re-review" },
-      approve:    { args: "<id>",                  desc: "Approve if gates pass" },
-      retry:      { args: "<id> [--fix=...]",      desc: "Retry with failure context" },
+      dispatch:   { args: "[repo] [pr#]",          desc: "Dispatch Capy platform review via Captain" },
       watch:      { args: "<id>",                  desc: "Poll + notify on completion" },
       unwatch:    { args: "<id>",                  desc: "Stop watching" },
       watches:    { args: "",                      desc: "List watches" },
@@ -343,20 +331,27 @@ export const status = defineCommand({
 
     const cfg = config.load();
 
-    let threads: ListResponse<Thread>, tasks: ListResponse<Task>;
+    let threads: ListResponse<Thread>;
     if (!args.json) {
       const s = spinner();
       s.start("Loading dashboard...");
-      [threads, tasks] = await Promise.all([api.listThreads({ limit: 10 }), api.listTasks({ limit: 30 })]);
+      threads = await api.listThreads({ limit: 10 });
       s.stop("Dashboard loaded");
     } else {
-      [threads, tasks] = await Promise.all([api.listThreads({ limit: 10 }), api.listTasks({ limit: 30 })]);
+      threads = await api.listThreads({ limit: 10 });
+    }
+
+    // Open PRs from configured repos
+    const repos = cfg.repos || [];
+    const openPRs = [];
+    for (const r of repos) {
+      openPRs.push(...github.listOpenPRs(r.repoFullName, 10));
     }
 
     if (args.json) {
       fmt.out({
         threads: threads.items || [],
-        tasks: tasks.items || [],
+        openPRs,
         watches: w.list(),
       });
       return;
@@ -368,38 +363,11 @@ export const status = defineCommand({
       active.forEach(t => console.log(`  ${t.id.slice(0, 14)}  ${(t.title || "(untitled)").slice(0, 50)}  [active]`));
     }
 
-    const allTasks = tasks.items || [];
-    const buckets: Record<string, typeof allTasks> = {};
-    allTasks.forEach(t => { (buckets[t.status] = buckets[t.status] || []).push(t); });
-
-    if (buckets.in_progress?.length) {
-      fmt.section("IN PROGRESS");
-      buckets.in_progress.forEach(t => {
-        const j = (t.jams || []).at(-1);
-        const stuck = j && j.status === "idle" && (!j.credits || (typeof j.credits === "object" && j.credits.llm === 0 && j.credits.vm === 0));
-        console.log(`  ${fmt.pad(t.identifier, 10)} ${fmt.pad((t.title || "").slice(0, 48), 50)}${stuck ? " !! STUCK" : ""}`);
+    if (openPRs.length) {
+      fmt.section(`OPEN PRs (${openPRs.length})`);
+      openPRs.forEach(pr => {
+        console.log(`  ${fmt.pad(pr.repoFullName.split("/")[1] || pr.repoFullName, 30)} #${pr.number}  ${(pr.title || "").slice(0, 45)}  +${pr.additions}/-${pr.deletions}`);
       });
-    }
-
-    if (buckets.needs_review?.length) {
-      fmt.section("NEEDS REVIEW");
-      buckets.needs_review.forEach(t => {
-        let prInfo = "no PR";
-        if (t.pullRequest?.number) {
-          const repo = t.pullRequest.repoFullName || cfg.repos[0]?.repoFullName || "";
-          const prData = github.getPR(repo, t.pullRequest.number);
-          const state = prData ? prData.state : t.pullRequest.state || "?";
-          const ci = github.getCIStatus(repo, t.pullRequest.number, prData);
-          const ciStr = ci ? (ci.allGreen ? "CI pass" : ci.noChecks ? "no CI" : "CI FAIL") : "?";
-          prInfo = `PR#${t.pullRequest.number} [${state}] ${ciStr}`;
-        }
-        console.log(`  ${fmt.pad(t.identifier, 10)} ${fmt.pad((t.title || "").slice(0, 42), 44)} ${prInfo}`);
-      });
-    }
-
-    if (buckets.backlog?.length) {
-      fmt.section(`BACKLOG (${buckets.backlog.length})`);
-      buckets.backlog.forEach(t => console.log(`  ${fmt.pad(t.identifier, 10)} ${(t.title || "").slice(0, 60)}`));
     }
 
     const watchEntries = w.list();
@@ -408,11 +376,6 @@ export const status = defineCommand({
       watchEntries.forEach(e => console.log(`  ${fmt.pad(e.id.slice(0, 18), 20)} type=${e.type}  every ${e.intervalMin}min`));
     }
 
-    const stuckCount = (buckets.in_progress || []).filter(t => {
-      const j = (t.jams || []).at(-1);
-      return j && j.status === "idle" && (!j.credits || (typeof j.credits === "object" && j.credits.llm === 0 && j.credits.vm === 0));
-    }).length;
-
-    log.info(`Summary: ${allTasks.length} tasks, ${(buckets.in_progress || []).length} active, ${(buckets.needs_review || []).length} review, ${stuckCount} stuck`);
+    log.info(`Summary: ${active.length} active threads, ${openPRs.length} open PRs, ${watchEntries.length} watches`);
   },
 });

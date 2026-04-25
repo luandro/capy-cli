@@ -1,5 +1,5 @@
 import * as config from "./config.js";
-import type { Task, Thread, ThreadMessage, DiffData, Model, ListResponse, PullRequestRef } from "./types.js";
+import type { Thread, ThreadMessage, Model, ListResponse } from "./types.js";
 
 async function rawRequest(apiKey: string, server: string, method: string, path: string, body?: unknown): Promise<any> {
   const url = `${server}${path}`;
@@ -98,51 +98,7 @@ export async function getThreadMessages(id: string, opts: { limit?: number } = {
   return request("GET", `/threads/${id}/messages?${p}`);
 }
 
-// --- Tasks ---
-export async function createTask(prompt: string, model?: string, opts: { title?: string; start?: boolean; labels?: string[] } = {}): Promise<Task> {
-  const cfg = config.load();
-  return request("POST", "/tasks", {
-    projectId: cfg.projectId,
-    prompt,
-    title: (opts.title || prompt).slice(0, 80),
-    repos: cfg.repos,
-    model: model || cfg.defaultModel,
-    start: opts.start !== false,
-    ...(opts.labels ? { labels: opts.labels } : {}),
-  });
-}
-
-export async function listTasks(opts: { limit?: number; status?: string } = {}): Promise<ListResponse<Task>> {
-  const cfg = config.load();
-  const p = new URLSearchParams({ projectId: cfg.projectId, limit: String(opts.limit || 30) });
-  if (opts.status) p.set("status", opts.status);
-  return request("GET", `/tasks?${p}`);
-}
-
-export async function getTask(id: string): Promise<Task> {
-  return request("GET", `/tasks/${id}`);
-}
-
-export async function startTask(id: string, model?: string): Promise<Task> {
-  return request("POST", `/tasks/${id}/start`, { model: model || config.load().defaultModel });
-}
-
-export async function stopTask(id: string, reason?: string): Promise<Task> {
-  return request("POST", `/tasks/${id}/stop`, reason ? { reason } : {});
-}
-
-export async function messageTask(id: string, msg: string): Promise<unknown> {
-  return request("POST", `/tasks/${id}/message`, { message: msg });
-}
-
-export async function createPR(id: string, opts: Record<string, unknown> = {}): Promise<PullRequestRef & { url?: string; number?: number; title?: string; headRef?: string; baseRef?: string }> {
-  return request("POST", `/tasks/${id}/pr`, opts);
-}
-
-export async function getDiff(id: string, mode = "run"): Promise<DiffData> {
-  return request("GET", `/tasks/${id}/diff?mode=${mode}`);
-}
-
+// --- Models ---
 export async function listModels(): Promise<{ models?: Model[] }> {
   return request("GET", "/models");
 }

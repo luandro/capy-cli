@@ -4,7 +4,7 @@ import { jsonArg } from "./_shared.js";
 export const watch = defineCommand({
   meta: { name: "watch", description: "Poll + notify on completion" },
   args: {
-    id: { type: "positional", description: "Task or thread ID", required: true },
+    id: { type: "positional", description: "Thread ID", required: true },
     interval: { type: "string", description: "Poll interval in minutes (1-30)", default: "3" },
     ...jsonArg,
   },
@@ -14,12 +14,11 @@ export const watch = defineCommand({
     const fmt = await import("../output.js");
 
     const interval = Math.max(1, Math.min(parseInt(args.interval) || config.load().watchInterval, 30));
-    const type = (args.id.length > 20 || (args.id.length > 10 && !args.id.match(/^[A-Z]+-\d+$/))) ? "thread" : "task";
-    const added = w.add(args.id, type, interval);
+    const added = w.add(args.id, "thread", interval);
 
-    if (args.json) { fmt.out({ id: args.id, type, interval, added }); return; }
+    if (args.json) { fmt.out({ id: args.id, type: "thread", interval, added }); return; }
     if (added) {
-      console.log(`Watching ${args.id} (${type}) every ${interval}min. Will notify when done.`);
+      console.log(`Watching ${args.id} (thread) every ${interval}min. Will notify when done.`);
     } else {
       console.log(`Already watching ${args.id}.`);
     }
@@ -29,7 +28,7 @@ export const watch = defineCommand({
 export const unwatch = defineCommand({
   meta: { name: "unwatch", description: "Stop watching" },
   args: {
-    id: { type: "positional", description: "Task or thread ID", required: true },
+    id: { type: "positional", description: "Thread ID", required: true },
     ...jsonArg,
   },
   async run({ args }) {
@@ -59,35 +58,20 @@ export const watches = defineCommand({
 export const _poll = defineCommand({
   meta: { name: "_poll", description: "Internal cron poll", hidden: true },
   args: {
-    id: { type: "positional", description: "ID", required: true },
-    type: { type: "positional", description: "task or thread" },
+    id: { type: "positional", description: "Thread ID", required: true },
   },
   async run({ args }) {
     const api = await import("../api.js");
     const w = await import("../watch.js");
 
-    const type = args.type || "task";
-
-    if (type === "thread") {
-      const data = await api.getThread(args.id);
-      if (data.status === "idle" || data.status === "archived") {
-        const taskLines = (data.tasks || []).map(t => `  ${t.identifier}: ${t.title} [${t.status}]`).join("\n");
-        const prLines = (data.pullRequests || []).map(p => `  PR#${p.number}: ${p.url} [${p.state}]`).join("\n");
-        let msg = `[Capy] Captain thread finished.\nTitle: ${data.title || "(untitled)"}\nStatus: ${data.status}`;
-        if (taskLines) msg += `\n\nTasks:\n${taskLines}`;
-        if (prLines) msg += `\n\nPRs:\n${prLines}`;
-        msg += `\n\nRun: capy review <task-id> for each task, then capy approve <task-id> if quality passes.`;
-        w.notify(msg);
-        w.remove(args.id);
-      }
-      return;
-    }
-
-    const data = await api.getTask(args.id);
-    if (data.status === "needs_review" || data.status === "archived") {
-      let msg = `[Capy] Task ${data.identifier} ready.\nTitle: ${data.title}\nStatus: ${data.status}`;
-      if (data.pullRequest) msg += `\nPR: ${data.pullRequest.url || "#" + data.pullRequest.number}`;
-      msg += `\n\nRun: capy review ${data.identifier}, then capy approve ${data.identifier} if quality passes.`;
+    const data = await api.getThread(args.id);
+    if (data.status === "idle" || data.status === "archived") {
+      const taskLines = (data.tasks || []).map(t => `  ${t.identifier}: ${t.title} [${t.status}]`).join("\n");
+      const prLines = (data.pullRequests || []).map(p => `  PR#${p.number}: ${p.url} [${p.state}]`).join("\n");
+      let msg = `[Capy] Captain thread finished.\nTitle: ${data.title || "(untitled)"}\nStatus: ${data.status}`;
+      if (taskLines) msg += `\n\nTasks:\n${taskLines}`;
+      if (prLines) msg += `\n\nPRs:\n${prLines}`;
+      msg += `\n\nRun: capy review-pr <repo> <pr#> to check quality gates.`;
       w.notify(msg);
       w.remove(args.id);
     }
