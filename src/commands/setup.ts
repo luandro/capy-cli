@@ -1,5 +1,7 @@
 import { defineCommand } from "citty";
 import { jsonArg } from "./_shared.js";
+import type { ListResponse, Thread, Task } from "../types.js";
+import type { OpenPR } from "../github.js";
 
 export const init = defineCommand({
   meta: { name: "init", description: "Interactive setup wizard" },
@@ -103,7 +105,7 @@ export const config = defineCommand({
   meta: { name: "config", description: "Get/set config" },
   args: {
     key: { type: "positional", description: "Config key (dot notation)" },
-    value: { type: "positional", description: "Value to set" },
+    value: { type: "positional", description: "Value to set", required: false },
     ...jsonArg,
   },
   async run({ args }) {
@@ -129,6 +131,124 @@ export const config = defineCommand({
     }
     configMod.set(args.key, args.value);
     console.log(`Set ${args.key} = ${configMod.get(args.key)}`);
+  },
+});
+
+export const projects = defineCommand({
+  meta: { name: "projects", description: "List and switch projects", alias: "project" },
+  args: {
+    switch_: { type: "string", alias: "s", description: "Switch to project by ID or task code" },
+    ...jsonArg,
+  },
+  async run({ args }) {
+    const api = await import("../api.js");
+    const config = await import("../config.js");
+    const fmt = await import("../output.js");
+    const { log } = await import("@clack/prompts");
+
+    const cfg = config.load();
+    const projects = await api.listProjects(cfg.apiKey, cfg.server);
+
+    if (!projects.length) {
+      if (args.json) { fmt.out([]); return; }
+      log.warn("No projects found for this API key. Create one at capy.ai first.");
+      return;
+    }
+
+    if (args.switch_) {
+      const target = args.switch_;
+      const match = projects.find(p => p.id === target || p.taskCode === target || p.name === target);
+      if (!match) {
+        console.error(`capy: project "${target}" not found. Available: ${projects.map(p => p.taskCode).join(", ")}`);
+        process.exit(1);
+      }
+      cfg.projectId = match.id;
+      cfg.repos = match.repos;
+      config.save(cfg);
+      if (args.json) { fmt.out({ switched: match.id, name: match.name, taskCode: match.taskCode }); return; }
+      log.success(`Switched to: ${match.name} (${match.taskCode})`);
+      if (match.repos.length) {
+        match.repos.forEach(r => console.log(`  ${r.repoFullName} (${r.branch})`));
+      }
+      return;
+    }
+
+    if (args.json) {
+      fmt.out(projects.map(p => ({
+        id: p.id,
+        name: p.name,
+        taskCode: p.taskCode,
+        repos: p.repos,
+        active: p.id === cfg.projectId,
+      })));
+      return;
+    }
+
+    fmt.table(["ACTIVE", "TASK CODE", "NAME", "REPOS"], projects.map(p => [
+      p.id === cfg.projectId ? "*" : " ",
+      p.taskCode,
+      (p.name || "").slice(0, 35),
+      `${p.repos.length} repo${p.repos.length !== 1 ? "s" : ""}`,
+    ]));
+    log.info(`Switch: capy projects --switch <task-code>`);
+  },
+});
+
+export const prs = defineCommand({
+  meta: { name: "prs", description: "List open PRs across configured repos", alias: "pulls" },
+  args: {
+    repo: { type: "string", alias: "r", description: "Filter to a specific repo (owner/repo)" },
+    limit: { type: "string", alias: "l", description: "Max PRs per repo", default: "10" },
+    ...jsonArg,
+  },
+  async run({ args }) {
+    const config = await import("../config.js");
+    const github = await import("../github.js");
+    const fmt = await import("../output.js");
+
+    const cfg = config.load();
+    const repos = cfg.repos || [];
+    if (!repos.length) {
+      console.error("capy: no repos configured. Run capy init or capy projects --switch <code>.");
+      process.exit(1);
+    }
+
+    const targetRepos = args.repo
+      ? repos.filter(r => r.repoFullName === args.repo || r.repoFullName.includes(args.repo as string))
+      : repos;
+
+    if (!targetRepos.length) {
+      console.error(`capy: repo "${args.repo}" not found. Available: ${repos.map(r => r.repoFullName).join(", ")}`);
+      process.exit(1);
+    }
+
+    const limit = parseInt(args.limit as string, 10) || 10;
+    const allPRs: OpenPR[] = [];
+
+    for (const r of targetRepos) {
+      const prs = github.listOpenPRs(r.repoFullName, limit);
+      allPRs.push(...prs);
+    }
+
+    if (args.json) {
+      fmt.out(allPRs);
+      return;
+    }
+
+    if (!allPRs.length) {
+      console.log("No open PRs found.");
+      return;
+    }
+
+    fmt.table(["REPO", "PR#", "TITLE", "AUTHOR", "BRANCH", "+/-"], allPRs.map(pr => [
+      pr.repoFullName.split("/")[1] || pr.repoFullName,
+      `#${pr.number}`,
+      (pr.title || "").slice(0, 45),
+      pr.author || "?",
+      pr.headRef || "?",
+      `+${pr.additions}/-${pr.deletions}`,
+    ]));
+    console.log(`\nReview a PR: capy review-pr <repo> <pr-number>`);
   },
 });
 
@@ -170,6 +290,8 @@ export const tools = defineCommand({
       diff:       { args: "<id>",                  desc: "View diff" },
       pr:         { args: "<id> [title]",          desc: "Create PR" },
       review:     { args: "<id>",                  desc: "Quality gates check" },
+      "review-pr":{ args: "<repo> <pr#>",          desc: "Quality gates on a PR directly" },
+      dispatch:    { args: "[repo] [pr#]",          desc: "Dispatch Capy platform review via Captain" },
       "re-review":{ args: "<id>",                  desc: "Trigger Greptile re-review" },
       approve:    { args: "<id>",                  desc: "Approve if gates pass" },
       retry:      { args: "<id> [--fix=...]",      desc: "Retry with failure context" },
@@ -177,6 +299,8 @@ export const tools = defineCommand({
       unwatch:    { args: "<id>",                  desc: "Stop watching" },
       watches:    { args: "",                      desc: "List watches" },
       models:     { args: "",                      desc: "List models" },
+      projects:   { args: "[--switch <code>]",     desc: "List/switch projects" },
+      prs:        { args: "[--repo <r>] [--limit]", desc: "List open PRs across repos" },
       tools:      { args: "",                      desc: "This list" },
       config:     { args: "[key] [value]",         desc: "Get/set config" },
       init:       { args: "",                      desc: "Interactive setup" },
@@ -219,7 +343,7 @@ export const status = defineCommand({
 
     const cfg = config.load();
 
-    let threads: any, tasks: any;
+    let threads: ListResponse<Thread>, tasks: ListResponse<Task>;
     if (!args.json) {
       const s = spinner();
       s.start("Loading dashboard...");
