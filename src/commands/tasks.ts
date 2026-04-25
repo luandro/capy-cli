@@ -4,7 +4,7 @@ import { modelArgs, jsonArg, resolveModel } from "./_shared.js";
 export const list = defineCommand({
   meta: { name: "list", description: "List tasks", alias: "ls" },
   args: {
-    status: { type: "positional", description: "Filter by status" },
+    status: { type: "positional", description: "Filter by status", required: false },
     ...jsonArg,
   },
   async run({ args }) {

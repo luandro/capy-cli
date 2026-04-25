@@ -1,38 +1,95 @@
 import { execFileSync } from "node:child_process";
 import type { PRData, CIStatus, GreptileReview, DiffFile, StatusCheck } from "./types.js";
 
-function gh(args: string[], opts: { timeout?: number } = {}): any | null {
+const ANSI_RE = /\x1b\[[0-9;]*[a-zA-Z]/g;
+function stripAnsi(s: string): string {
+  return s.replace(ANSI_RE, "");
+}
+
+function ghJson(args: string[], opts: { timeout?: number } = {}): any | null {
   try {
-    return JSON.parse(execFileSync("gh", args, {
+    const raw = execFileSync("gh", args, {
       encoding: "utf8",
       timeout: opts.timeout || 15000,
       maxBuffer: 5 * 1024 * 1024,
-    }));
+    });
+    return JSON.parse(stripAnsi(raw));
   } catch {
     return null;
   }
 }
 
+function ghRaw(args: string[], opts: { timeout?: number; maxBuffer?: number } = {}): string | null {
+  try {
+    return execFileSync("gh", args, {
+      encoding: "utf8",
+      timeout: opts.timeout || 15000,
+      maxBuffer: opts.maxBuffer || 5 * 1024 * 1024,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export interface OpenPR {
+  number: number;
+  title: string;
+  state: string;
+  url: string;
+  headRef: string;
+  baseRef: string;
+  author: string;
+  createdAt: string;
+  updatedAt: string;
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  repoFullName: string;
+}
+
+export function listOpenPRs(repo: string, limit = 20): OpenPR[] {
+  const data = ghJson(["pr", "list", "--repo", repo, "--state", "open", "--limit", String(limit), "--json",
+    "number,title,url,headRefName,baseRefName,author,createdAt,updatedAt,additions,deletions,changedFiles"]);
+  if (!data || !Array.isArray(data)) return [];
+  return data.map((pr: any) => ({
+    number: pr.number,
+    title: pr.title || "",
+    state: "OPEN",
+    url: pr.url || "",
+    headRef: pr.headRefName || "",
+    baseRef: pr.baseRefName || "",
+    author: pr.author?.login || pr.author || "",
+    createdAt: pr.createdAt || "",
+    updatedAt: pr.updatedAt || "",
+    additions: pr.additions || 0,
+    deletions: pr.deletions || 0,
+    changedFiles: pr.changedFiles || 0,
+    repoFullName: repo,
+  }));
+}
+
 export function getPR(repo: string, number: number): PRData | null {
-  return gh(["pr", "view", String(number), "--repo", repo, "--json",
+  return ghJson(["pr", "view", String(number), "--repo", repo, "--json",
     "state,mergeable,mergedAt,closedAt,headRefName,baseRefName,title,body,url,number,additions,deletions,changedFiles,reviewDecision,statusCheckRollup,reviews,comments"]);
 }
 
 export function getPRReviewComments(repo: string, number: number): any[] {
   try {
-    const out = execFileSync("gh", ["api", `repos/${repo}/pulls/${number}/comments`, "--paginate"], {
-      encoding: "utf8", timeout: 15000, maxBuffer: 5 * 1024 * 1024,
+    const raw = ghRaw(["api", `repos/${repo}/pulls/${number}/comments`, "--paginate"], {
+      timeout: 15000, maxBuffer: 5 * 1024 * 1024,
     });
-    return JSON.parse(out);
+    if (!raw) return [];
+    return JSON.parse(stripAnsi(raw));
   } catch { return []; }
 }
 
 export function getPRIssueComments(repo: string, number: number): any[] {
   try {
-    const out = execFileSync("gh", ["api", `repos/${repo}/issues/${number}/comments`, "--paginate"], {
-      encoding: "utf8", timeout: 15000, maxBuffer: 5 * 1024 * 1024,
+    const raw = ghRaw(["api", `repos/${repo}/issues/${number}/comments`, "--paginate"], {
+      timeout: 15000, maxBuffer: 5 * 1024 * 1024,
     });
-    return JSON.parse(out);
+    if (!raw) return [];
+    return JSON.parse(stripAnsi(raw));
   } catch { return []; }
 }
 
@@ -99,10 +156,11 @@ export function diffHasTests(files: DiffFile[]): boolean {
 export function getUnresolvedThreads(repo: string, number: number): { body: string; author: string }[] {
   try {
     const query = `query { repository(owner:"${repo.split("/")[0]}", name:"${repo.split("/")[1]}") { pullRequest(number:${number}) { reviewThreads(first:100) { nodes { isResolved isOutdated comments(first:1) { nodes { body author { login } } } } } } } }`;
-    const out = execFileSync("gh", ["api", "graphql", "-f", `query=${query}`], {
-      encoding: "utf8", timeout: 15000,
+    const raw = ghRaw(["api", "graphql", "-f", `query=${query}`], {
+      timeout: 15000,
     });
-    const data = JSON.parse(out);
+    if (!raw) return [];
+    const data = JSON.parse(stripAnsi(raw));
     const threads = data?.data?.repository?.pullRequest?.reviewThreads?.nodes || [];
     return threads.filter((t: any) => !t.isResolved && !t.isOutdated).map((t: any) => ({
       body: t.comments?.nodes?.[0]?.body?.slice(0, 200) || "",

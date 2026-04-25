@@ -16,34 +16,41 @@ function getGreptileStatusCheck(pr: PRData | null): string | null {
   return null;
 }
 
-export async function check(task: Task): Promise<QualityResult> {
-  const cfg = config.load();
-  const thresholds = cfg.quality;
-  const gates: QualityGate[] = [];
+function summarize(gates: QualityGate[]): { pass: boolean; passed: number; total: number; summary: string } {
+  const passed = gates.filter(g => g.pass).length;
+  const total = gates.length;
+  const allPass = gates.every(g => g.pass);
+  const failing = gates.filter(g => !g.pass);
 
-  const reviewProvider = cfg.quality.reviewProvider || "greptile";
+  let summary: string;
+  if (allPass) {
+    summary = `${passed}/${total} gates passing. Ready to merge.`;
+  } else {
+    summary = `${passed}/${total} gates passing:\n` +
+      failing.map(g => `  - ${g.name}: ${g.detail}`).join("\n");
+  }
+  return { pass: allPass, passed, total, summary };
+}
+
+/**
+ * Shared gate logic for PR open state, CI, Greptile, and threads.
+ * Appends gates to the provided array.
+ */
+async function runGates(
+  gates: QualityGate[],
+  repo: string,
+  prNum: number,
+  pr: PRData | null,
+): Promise<void> {
+  const cfg = config.load();
+  const thresholds = cfg.quality || { reviewProvider: "greptile", requireTests: false };
+  const reviewProvider = thresholds.reviewProvider || "greptile";
   const hasGreptileKey = !!(cfg.greptileApiKey || process.env.GREPTILE_API_KEY);
   const useGreptile = (reviewProvider === "greptile" || reviewProvider === "both") && hasGreptileKey;
   const useCapy = reviewProvider === "capy" || reviewProvider === "both";
-
-  const hasPR = !!(task.pullRequest && task.pullRequest.number);
-  gates.push({ name: "pr_exists", pass: hasPR, detail: hasPR ? `PR#${task.pullRequest!.number}` : "No PR created" });
-
-  if (!hasPR) {
-    return {
-      pass: false, passed: 0, total: 1, gates,
-      summary: "No PR. Create one first: capy pr " + (task.identifier || task.id),
-    };
-  }
-
-  const repo = task.pullRequest!.repoFullName || (cfg.repos[0] && cfg.repos[0].repoFullName);
-  if (!repo) {
-    return { pass: false, passed: 0, total: 1, gates, summary: "No repo configured. Run: capy init" };
-  }
-  const prNum = task.pullRequest!.number!;
   const defaultBranch = cfg.repos.find(r => r.repoFullName === repo)?.branch || "main";
 
-  const pr = github.getPR(repo, prNum);
+  // PR state
   if (pr) {
     const merged = pr.state === "MERGED";
     const open = pr.state === "OPEN";
@@ -54,6 +61,7 @@ export async function check(task: Task): Promise<QualityResult> {
     });
   }
 
+  // CI
   const ci = github.getCIStatus(repo, prNum, pr);
   if (ci) {
     const nonGreptile = (f: { name: string }) => !(f.name || "").toLowerCase().includes("greptile");
@@ -73,9 +81,9 @@ export async function check(task: Task): Promise<QualityResult> {
     });
   }
 
+  // Greptile
   if (useGreptile) {
     const status = getGreptileStatusCheck(pr);
-
     if (status === "pending") {
       gates.push({ name: "greptile", pass: false, detail: "Review still processing" });
     } else {
@@ -88,7 +96,6 @@ export async function check(task: Task): Promise<QualityResult> {
           : `${unaddressed.length} unaddressed: ${unaddressed.slice(0, 3).map(u => `${u.file}:${u.line}`).join(", ")}`,
         issues: unaddressed,
       });
-
       if (status === "failure") {
         gates.push({ name: "greptile_check", pass: false, detail: "Status check failing" });
       } else if (status === "success") {
@@ -97,6 +104,7 @@ export async function check(task: Task): Promise<QualityResult> {
     }
   }
 
+  // Threads
   if (useCapy) {
     const unresolved = github.getUnresolvedThreads(repo, prNum);
     gates.push({
@@ -106,7 +114,33 @@ export async function check(task: Task): Promise<QualityResult> {
       threads: unresolved,
     });
   }
+}
 
+export async function check(task: Task): Promise<QualityResult> {
+  const gates: QualityGate[] = [];
+
+  const hasPR = !!(task.pullRequest && task.pullRequest.number);
+  gates.push({ name: "pr_exists", pass: hasPR, detail: hasPR ? `PR#${task.pullRequest!.number}` : "No PR created" });
+
+  if (!hasPR) {
+    return {
+      pass: false, passed: 0, total: 1, gates,
+      summary: "No PR. Create one first: capy pr " + (task.identifier || task.id),
+    };
+  }
+
+  const cfg = config.load();
+  const repo = task.pullRequest!.repoFullName || (cfg.repos[0] && cfg.repos[0].repoFullName);
+  if (!repo) {
+    return { pass: false, passed: 0, total: 1, gates, summary: "No repo configured. Run: capy init" };
+  }
+  const prNum = task.pullRequest!.number!;
+
+  const pr = github.getPR(repo, prNum);
+  await runGates(gates, repo, prNum, pr);
+
+  // Tests gate (requires Capy diff API, only available for tasks)
+  const thresholds = cfg.quality || { reviewProvider: "greptile", requireTests: false };
   if (thresholds.requireTests) {
     let diffFiles = null;
     try { diffFiles = (await api.getDiff(task.identifier || task.id)).files || null; } catch {}
@@ -114,18 +148,23 @@ export async function check(task: Task): Promise<QualityResult> {
     gates.push({ name: "tests", pass: hasTests, detail: hasTests ? "Tests in diff" : "No test files in diff" });
   }
 
-  const passed = gates.filter(g => g.pass).length;
-  const total = gates.length;
-  const allPass = gates.every(g => g.pass);
-  const failing = gates.filter(g => !g.pass);
+  const result = summarize(gates);
+  return { ...result, gates };
+}
 
-  let summary: string;
-  if (allPass) {
-    summary = `${passed}/${total} gates passing. Ready to merge.`;
-  } else {
-    summary = `${passed}/${total} gates passing:\n` +
-      failing.map(g => `  - ${g.name}: ${g.detail}`).join("\n");
-  }
+/**
+ * Run quality gates directly on a GitHub PR, without requiring a Capy task.
+ * Skips the `tests` gate (needs Capy diff API) and `pr_exists` (we know it exists).
+ */
+export async function checkPR(repo: string, prNum: number): Promise<QualityResult> {
+  const gates: QualityGate[] = [];
 
-  return { pass: allPass, passed, total, gates, summary };
+  // PR exists (we know it does since caller found it)
+  gates.push({ name: "pr_exists", pass: true, detail: `PR#${prNum}` });
+
+  const pr = github.getPR(repo, prNum);
+  await runGates(gates, repo, prNum, pr);
+
+  const result = summarize(gates);
+  return { ...result, gates };
 }
